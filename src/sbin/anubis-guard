@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from ag_core import GuardError
-from ag_runtime import Runtime, install, preflight
+from ag_runtime import Runtime, clean_nginx_sockets, install, preflight
 
 
 def main(args):
@@ -59,13 +59,16 @@ def main(args):
         raise GuardError("Expected an explicit domain ID scope")
     if args == ["reconcile"]:
         return runtime.reconcile()
+    if args == ["clean-nginx-sockets"]:
+        clean_nginx_sockets()
+        return ""
     if args == ["uninstall"]:
         return runtime.uninstall()
-    if len(args) == 2 and args[0] == "save":
+    if len(args) == 2 and args[0] in ("save", "save-customer"):
         payload = sys.stdin.read(65537)
         if len(payload) > 65536:
             raise GuardError("Settings payload is too large")
-        return runtime.apply(args[1], json.loads(payload))
+        return runtime.apply(args[1], json.loads(payload), customer=args[0] == "save-customer")
     if len(args) in (3, 4) and args[0] == "render":
         content = sys.stdin.read(4 * 1024 * 1024 + 1)
         if len(content) > 4 * 1024 * 1024:

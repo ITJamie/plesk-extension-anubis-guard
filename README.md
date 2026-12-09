@@ -45,7 +45,7 @@ Anubis **1.28.1 linux-amd64** is pinned in `runtime.lock.json`, including its up
 python3 tools/build.py
 ```
 
-Output: `dist/anubis-guard-0.8.3.zip` and its SHA-256 file. On installation, the helper downloads that exact GitHub release over HTTPS, checks its SHA-256 before extracting or executing it, and caches an immutable version under `/var/lib/plesk-anubis/runtime/`. A failed download or checksum mismatch aborts before changing services or website routing. The cached runtime is reused; there are no request-time downloads or automatic tracking of `latest`.
+Output: `dist/anubis-guard-0.9.0.zip` and its SHA-256 file. On installation, the helper downloads that exact GitHub release over HTTPS, checks its SHA-256 before extracting or executing it, and caches an immutable version under `/var/lib/plesk-anubis/runtime/`. A failed download or checksum mismatch aborts before changing services or website routing. The cached runtime is reused; there are no request-time downloads or automatic tracking of `latest`.
 
 For an offline installer, bundle the verified upstream release:
 
@@ -59,7 +59,7 @@ Or download the archive on another machine and build offline:
 python3 tools/build.py --runtime-archive /path/to/anubis-1.28.1-linux-amd64.tar.gz
 ```
 
-These options produce `dist/anubis-guard-0.8.3-offline.zip`, retaining the complete upstream runtime archive contents and integrity manifest. ZIP paths, timestamps, permissions, and ordering are deterministic.
+These options produce `dist/anubis-guard-0.9.0-offline.zip`, retaining the complete upstream runtime archive contents and integrity manifest. ZIP paths, timestamps, permissions, and ordering are deterministic.
 
 This workspace cannot resolve external hosts from the shell, so the binary payload and live download could not be tested here. A reproducible, **non-installable source archive** is also available:
 
@@ -72,7 +72,7 @@ python3 tools/build.py --source-only
 After building a release ZIP and completing the staging acceptance checks, install it through **Extensions → My Extensions → Upload Extension**, or as root:
 
 ```sh
-plesk bin extension --install /path/to/anubis-guard-0.8.3.zip
+plesk bin extension --install /path/to/anubis-guard-0.9.0.zip
 ```
 
 Administrators open **Extensions → Anubis Guard**. Customers use **Anubis Guard** in the hosting panel navigation or the website's Security section. The domain button opens that website's controls; the navigation entry lists all sites the account is authorized to manage. New websites start disabled. Enable a site, optionally add exclusions, and save. Aliases inherit the hosting domain's configuration; independently hosted subdomains appear separately.
@@ -81,19 +81,19 @@ Customers can enable/disable protection, edit both path and IP exclusions, and i
 
 ### Plan permission
 
-The native Plesk permission **Manage Anubis protection** (`manage_protection` within this extension) is declared enabled by default. It can be restricted through service plan/subscription permissions. Both the subscription permission and the current client's permission must allow management; Plesk-authorized delegated sites use the same checks.
+The native Plesk permission **Manage Anubis protection** (`manage_protection` within this extension) defaults to disabled. Administrators can grant it through service plan or subscription permissions. Both the subscription permission and the current client's permission must allow management. Plesk-authorized delegated sites use the same checks.
 
 Revoking the permission hides customer entry points where applicable and prevents customer reads/changes for affected sites. It does **not** turn off existing protection or stop Anubis. An administrator can still inspect or disable those sites. Re-granting the permission restores customer controls.
 
 To upgrade an existing installation:
 
 ```sh
-plesk bin extension --upgrade /root/git/extension/dist/anubis-guard-0.8.3.zip
+plesk bin extension --upgrade /root/git/extension/dist/anubis-guard-0.9.0.zip
 ```
 
 Refresh the panel after upgrading. Validate the customer/plan checks in `docs/acceptance.md` using separate customer accounts before broader rollout.
 
-Excluded paths are literal decoded prefixes, not regular expressions. `/api/` covers descendants; `/api` also covers `/apiary`. Query strings, percent escapes, traversal, root-wide exclusions, and Anubis endpoint exclusions are rejected. Excluded IPs accept addresses or CIDRs; CIDRs are normalized. These requests bypass Anubis's policy checks, while ordinary requests use its pinned default policy.
+Path exclusions match case-sensitively against the normalized path supplied by nginx. `/api` covers the exact path and its descendants. Use `/api/` to cover the slash and descendant paths only. Query strings, percent escapes, traversal, root-wide exclusions, and Anubis endpoint exclusions are rejected. Excluded IPs accept addresses or CIDRs; CIDRs are normalized. These requests bypass Anubis's policy checks, while ordinary requests use its pinned default policy.
 
 Each site has an **If Anubis is unavailable** setting, available to administrators and authorized customers:
 

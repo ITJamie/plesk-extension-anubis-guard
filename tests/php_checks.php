@@ -29,6 +29,7 @@ class pm_Domain
     }
     public static function getByDomainId($id) { return new self($id); }
     public static function getAllDomains() { return array_map(static fn ($id) => new self($id), self::$records); }
+    public static function getDomainsByClient($client) { return array_map(static fn ($id) => new self($id), pm_Session::$accessible); }
     public function getId() { return $this->id; }
     public function getIpAddresses($public) { return ['192.0.2.1']; }
     public function hasPermission($name)
@@ -40,6 +41,8 @@ class pm_Domain
 class Modules_AnubisGuard_Bridge
 {
     public static array $calls = [];
+    public static array $protected = [7];
+    public static function hasRenderState(int $id): bool { return in_array($id, self::$protected, true); }
     public static function transform(int $id, string $template, string $content): string
     {
         self::$calls[] = [$id, $template, $content];
@@ -71,6 +74,11 @@ $domain = new pm_Domain();
 check($hook->processTemplate('other.php', 'unchanged', $domain) === 'unchanged', 'Unrelated templates changed');
 check($hook->processTemplate('domain/nginxDomainVirtualHost.php', 'server {}', null) === 'server {}', 'Domain-less template changed');
 check($hook->processTemplate('domain/nginxDomainVirtualHost.php', 'server {}', $domain) === '[server {}]', 'Rendered template hook failed');
+$before = count(Modules_AnubisGuard_Bridge::$calls);
+$unprotected = new pm_Domain(8);
+check($hook->processTemplate('domain/nginxDomainVirtualHost.php', '<?php echo "original"; ?>', $unprotected) === '<?php echo "original"; ?>', 'Unprotected source template changed');
+check($hook->getDomainApacheConfig($unprotected) === '', 'Unprotected Apache config changed');
+check(count(Modules_AnubisGuard_Bridge::$calls) === $before, 'Unprotected domain spawned the render helper');
 foreach (['<?php echo "first"; return; ?>never', '<?php echo "normal"; ?>'] as $source) {
     $wrapped = $hook->processTemplate('/templates/default/domain/nginxDomainVirtualHost.php', $source, $domain);
     ob_start();
@@ -205,7 +213,7 @@ $api->request->body = '{"id":7,"enabled":true,"paths":["/api/"],"ips":["192.0.2.
 $api->saveAction();
 check($api->_helper->result === ['ok' => true], 'Customer cannot save own-domain settings');
 $lastCall = end(Modules_AnubisGuard_Bridge::$calls);
-check($lastCall[0] === ['save', '7'] && json_decode($lastCall[1], true)['paths'] === ['/api/'] &&
+check($lastCall[0] === ['save-customer', '7'] && json_decode($lastCall[1], true)['paths'] === ['/api/'] &&
     json_decode($lastCall[1], true)['ips'] === ['192.0.2.0/24'], 'Customer exclusions were removed');
 $api = new ApiController(); $api->request->token = $csrf;
 $api->request->body = '{"id":7,"enabled":false,"paths":[],"ips":[]}';
@@ -231,7 +239,7 @@ catch (pm_Exception $error) { check($page->response->code === 403, 'Unauthorized
 require __DIR__ . '/../src/plib/hooks/Permissions.php';
 require __DIR__ . '/../src/plib/hooks/CustomButtons.php';
 $permission = (new Modules_AnubisGuard_Permissions())->getPermissions()['manage_protection'];
-check($permission['default'] === true, 'Customer permission should be enabled by default');
+check($permission['default'] === false, 'Customer permission should require plan opt-in');
 $buttons = new Modules_AnubisGuard_CustomButtons();
 check($buttons->isVisible() && $buttons->isDomainVisible(['site_id' => 7]), 'Authorized customer entry points are hidden');
 check(!$buttons->isDomainVisible(['site_id' => 8]), 'Another tenant domain button is visible');

@@ -151,7 +151,8 @@ class ApiController extends pm_Controller_Action
                 $this->_helper->json(['error' => 'You do not have permission to manage Anubis for this website.']);
                 return;
             }
-            $this->_helper->json(Modules_AnubisGuard_Bridge::json(['save', $id], json_encode($data, JSON_THROW_ON_ERROR)));
+            $command = Modules_AnubisGuard_Access::isAdmin() ? 'save' : 'save-customer';
+            $this->_helper->json(Modules_AnubisGuard_Bridge::json([$command, $id], json_encode($data, JSON_THROW_ON_ERROR)));
         } catch (Throwable $error) {
             $this->getResponse()->setHttpResponseCode(400);
             $this->_helper->json(['error' => $error->getMessage()]);

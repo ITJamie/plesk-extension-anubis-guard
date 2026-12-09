@@ -8,24 +8,31 @@ import os
 from pathlib import Path
 import platform
 import pwd
+import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import time
 
-from ag_core import GuardError, Transformer, apache_guard, domain_id, ingress, policy, settings
+from ag_core import NGINX_MAPS, SETTINGS_KEYS, GuardError, Transformer, apache_guard, domain_id, ingress, policy, settings
 from ag_payload import acquire
 
 MODULE = Path("/usr/local/psa/admin/sbin/modules/anubis-guard")
 ROOT = Path("/var/lib/plesk-anubis")
 RUN = Path("/run/plesk-anubis")
 NGINX = Path("/etc/nginx/conf.d/zz-anubis-guard.conf")
+NGINX_START = Path("/etc/systemd/system/nginx.service.d/plesk-anubis.conf")
 USER = "plesk-anubis"
 UNIT = "plesk-anubis@{}.service"
+RENDER_DEFAULTS = {"failure_mode": "closed", "protection_scope": "all",
+                   "included_paths": [], "image_style": "original"}
+POLICY_KEYS = ("paths", "ips", "challenge_mode", "difficulty")
+DEFAULT_SITE_LIMIT = 16
 
 
-def atomic(path, data, mode=0o600):
+def atomic(path, data, mode=0o600, group=None):
     path = Path(path)
     tmp = path.with_name(path.name + "." + secrets.token_hex(8) + ".new")
     # Root-owned parents; never follow a preexisting temporary symlink.
@@ -34,8 +41,10 @@ def atomic(path, data, mode=0o600):
         with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as handle:
             handle.write(data)
             handle.flush()
+            if group is not None:
+                os.chown(tmp, 0, group)
+            os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
         directory = os.open(str(path.parent), os.O_DIRECTORY)
         try:
@@ -66,6 +75,40 @@ def durable_unlink(path):
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+def publish(path, data, mode, group=None):
+    """Keep the current inode when both content and permissions are current."""
+    try:
+        current = path.stat()
+    except FileNotFoundError:
+        current = None
+    expected = data if isinstance(data, bytes) else data.encode()
+    if current is None or path.read_bytes() != expected:
+        atomic(path, data, mode, group)
+        return
+    if group is not None and (current.st_uid, current.st_gid) != (0, group):
+        os.chown(path, 0, group)
+    if stat.S_IMODE(current.st_mode) != mode:
+        os.chmod(path, mode)
+
+
+def clean_nginx_sockets():
+    """Run on nginx service start. Preserve live listeners and Anubis sockets."""
+    if not RUN.is_dir():
+        return
+    candidates = []
+    for directory in RUN.iterdir():
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", directory.name) or directory.is_symlink() or not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if re.fullmatch(r"(router|[br]-[0-9a-f]{12})\.sock", path.name) and path.is_socket() and not path.is_symlink():
+                candidates.append(path)
+    live = {fields[7] for line in Path("/proc/net/unix").read_text().splitlines()[1:]
+            if len(fields := line.split(maxsplit=7)) == 8}
+    for path in candidates:
+        if str(path) not in live:
+            path.unlink(missing_ok=True)
 
 
 def install_artwork():
@@ -118,12 +161,31 @@ class Runtime:
         if not self.state_path.exists():
             return {"version": 1, "domains": {}}
         data = json.loads(self.state_path.read_text())
-        if data.get("version") != 1 or not isinstance(data.get("domains"), dict):
+        if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("domains"), dict):
             raise GuardError("Unsupported or damaged extension state; restore its backup")
         return data
 
     def write(self, state):
         atomic(self.state_path, json.dumps(state, indent=2) + "\n")
+        self.publish_render_state(state)
+
+    def publish_render_state(self, state):
+        directory = ROOT / "render"
+        directory.mkdir(mode=0o711, exist_ok=True)
+        if stat.S_IMODE(directory.stat().st_mode) != 0o711:
+            os.chmod(directory, 0o711)
+        enabled = set()
+        for ident, config in state["domains"].items():
+            if config.get("enabled"):
+                name = f"{domain_id(ident)}.json"
+                enabled.add(name)
+                snapshot = {key: config.get(key, default) for key, default in RENDER_DEFAULTS.items()}
+                snapshot["origin_key"] = config.get("origin_key")
+                publish(directory / name, json.dumps(snapshot) + "\n", 0o600)
+        for path in directory.glob("*.json"):
+            if path.name not in enabled:
+                durable_unlink(path)
+        publish(directory / "ready", "", 0o644)
 
     def locked(self):
         ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -179,9 +241,13 @@ class Runtime:
         return {"domains": output, "runtime_version": Versions(self).version()}
 
     def reconfigure(self, name):
+        self.reconfigure_sites([name])
+
+    def reconfigure_sites(self, names):
         # The panel can itself be proxied through nginx on :443. A hard restart
         # here drops the API connection that is waiting for this operation.
-        execute(["/usr/local/psa/admin/sbin/httpdmng", "--reconfigure-domain", name, "-no-restart"], timeout=180)
+        for name in names:
+            execute(["/usr/local/psa/admin/sbin/httpdmng", "--reconfigure-domain", name, "-no-restart"], timeout=180)
         execute(["/usr/sbin/nginx", "-t"])
         # Apache may be absent or stopped on nginx/PHP-FPM installations. Reload
         # only a running service, and activate its origin guard before the edge.
@@ -189,8 +255,33 @@ class Runtime:
             "/usr/bin/systemctl", "show", "httpd", "--property=ActiveState", "--value"]).strip() == "active"
         if apache_active:
             execute(["/usr/sbin/httpd", "-t"])
+        self.record_reload()
+        if apache_active:
             execute(["/usr/bin/systemctl", "reload", "httpd"])
         execute(["/usr/bin/systemctl", "reload", "nginx"])
+
+    def check_reload_interval(self):
+        # Admin recovery can proceed immediately. Customer-triggered web
+        # activations honor at least Plesk's configured Apache interval.
+        stamp = ROOT / "last-reload"
+        if stamp.exists():
+            configured = execute(["/usr/sbin/plesk", "db", "-N", "-B", "-e",
+                                  "SELECT val FROM misc WHERE param='restart_apache_interval'"]).strip()
+            interval = max(60, int(configured or "0"))
+            elapsed = max(0, time.time() - float(stamp.read_text()))
+            if elapsed < interval:
+                raise GuardError(f"A server-wide web configuration change was made recently. "
+                                 f"Try again in {int(interval - elapsed) + 1} seconds.")
+    def record_reload(self):
+        atomic(ROOT / "last-reload", f"{time.time()}\n")
+
+    def check_site_limit(self, state):
+        path = ROOT / "site-limit"
+        limit = int(path.read_text().strip()) if path.exists() else DEFAULT_SITE_LIMIT
+        if limit < 1:
+            raise GuardError("The Anubis site-limit must be a positive integer")
+        if sum(bool(config.get("enabled")) for config in state["domains"].values()) >= limit:
+            raise GuardError(f"The server's Anubis limit of {limit} protected sites has been reached")
 
     def prepare(self, ident, config):
         from ag_geoip import GeoIP
@@ -230,20 +321,17 @@ class Runtime:
         os.chmod(policies, 0o750)
         os.chown(policies, 0, group.gr_gid)
         versioned_policy = policies / (versions.version() + ".json")
-        atomic(versioned_policy, policy_text, 0o640)
-        os.chown(versioned_policy, 0, group.gr_gid)
+        publish(versioned_policy, policy_text, 0o640, group.gr_gid)
         # Keep the diagnostic path while running instances watch their own
         # version-specific policy, never another runtime's database namespace.
-        atomic(directory / "policy.json", policy_text, 0o640)
-        os.chown(directory / "policy.json", 0, group.gr_gid)
+        publish(directory / "policy.json", policy_text, 0o640, group.gr_gid)
         key = directory / "signing-key"
         if not key.exists():
             # Anubis accepts the 32-byte ed25519 seed, hex encoded.
             atomic(key, secrets.token_hex(32) + "\n", 0o640)
             os.chown(key, 0, group.gr_gid)
         values = self.service_environment(ident)
-        atomic(directory / "environment", "".join(f'{k}="{v}"\n' for k, v in values.items()), 0o640)
-        os.chown(directory / "environment", 0, group.gr_gid)
+        publish(directory / "environment", "".join(f'{k}="{v}"\n' for k, v in values.items()), 0o640, group.gr_gid)
 
     def service_environment(self, ident):
         from ag_versions import Versions
@@ -261,11 +349,10 @@ class Runtime:
         }
 
     def routing(self, state):
-        atomic(NGINX, "# Anubis private domain routers\n"
-               "map $http_upgrade $anubis_guard_connection { default upgrade; '' close; }\n" + "\n".join(
+        publish(NGINX, "# Anubis private domain routers\n" + NGINX_MAPS + "\n".join(
             ingress(ident) for ident, config in sorted(state["domains"].items()) if config.get("enabled")), 0o644)
         # systemd-tmpfiles runs before nginx at boot; /run is volatile.
-        atomic(Path("/etc/tmpfiles.d/plesk-anubis.conf"), f"d {RUN} 0755 root root -\n" + "".join(
+        publish(Path("/etc/tmpfiles.d/plesk-anubis.conf"), f"d {RUN} 0755 root root -\n" + "".join(
             f"d {RUN}/{domain_id(ident)} 0770 root nginx -\n"
             for ident, config in sorted(state["domains"].items()) if config.get("enabled")), 0o644)
 
@@ -307,7 +394,7 @@ class Runtime:
         if not old or not old.get("enabled"):
             self.stop(ident)
 
-    def apply(self, ident, submitted):
+    def apply(self, ident, submitted, customer=False):
         ident = str(domain_id(ident))
         clean = settings(submitted)
         with self.locked():
@@ -322,31 +409,41 @@ class Runtime:
             previous = self.read()
             state = copy.deepcopy(previous)
             old = previous["domains"].get(ident, {})
+            was_enabled = old.get("enabled", False)
+            if clean["enabled"] and not was_enabled:
+                self.check_site_limit(previous)
+            if old and all(clean[key] == old.get(key) for key in clean):
+                return {"ok": True}
+            routing_changed = clean["enabled"] != was_enabled or (
+                was_enabled and any(clean[key] != old.get(key, default) for key, default in RENDER_DEFAULTS.items()))
+            policy_changed = clean["enabled"] and (
+                not was_enabled or any(clean[key] != old.get(key) for key in POLICY_KEYS))
+            if routing_changed and customer:
+                self.check_reload_interval()
             config = {**old, **clean, "name": domain["name"], "last_error": "",
                       "origin_key": old.get("origin_key") or secrets.token_hex(32)}
             state["domains"][ident] = config
             # Durable journal allows the timer to recover an interrupted apply.
             transaction = {"id": ident, "previous": previous, "domain": domain, "routing_changed": False}
             atomic(ROOT / "pending.json", json.dumps(transaction))
-            routing_changed = False
             try:
-                if clean["enabled"]:
+                if policy_changed or (clean["enabled"] and routing_changed):
                     self.prepare(ident, config)
+                if policy_changed:
                     self.start(ident)
-                # Mark before changing routing/state so crash recovery always
-                # restores potentially touched web configuration.
-                transaction["routing_changed"] = True
-                atomic(ROOT / "pending.json", json.dumps(transaction))
-                routing_changed = True
+                if routing_changed:
+                    transaction["routing_changed"] = True
+                    atomic(ROOT / "pending.json", json.dumps(transaction))
                 self.write(state)
-                self.routing(state)
-                self.reconfigure(domain["name"])
-                if not clean["enabled"]:
+                if routing_changed:
+                    self.routing(state)
+                    self.reconfigure(domain["name"])
+                if was_enabled and not clean["enabled"]:
                     self.stop(ident)
                 durable_unlink(ROOT / "pending.json")
             except Exception as exc:
                 try:
-                    self.restore(ident, previous, domain, routing_changed)
+                    self.restore(ident, previous, domain, transaction["routing_changed"])
                     restored = self.read()
                     restored["domains"].setdefault(ident, {"enabled": False, "paths": [], "ips": [], "name": domain["name"]})["last_error"] = str(exc)
                     self.write(restored)
@@ -358,9 +455,18 @@ class Runtime:
 
     def render(self, ident, template, content, origins=None):
         ident = str(domain_id(ident))
-        config = self.read()["domains"].get(ident, {})
-        if not config.get("enabled"):
-            return content
+        directory = ROOT / "render"
+        if (directory / "ready").is_file():
+            try:
+                config = json.loads((directory / f"{ident}.json").read_text())
+            except FileNotFoundError:
+                return content
+        else:
+            config = self.read()["domains"].get(ident, {})
+            if not config.get("enabled"):
+                return content
+        if not isinstance(config, dict):
+            raise GuardError(f"Invalid web configuration snapshot for domain ID {ident}")
         if template == "apache":
             return apache_guard(config["origin_key"])
         if template != Transformer.TEMPLATE:
@@ -390,8 +496,10 @@ class Runtime:
                     self.write(transaction["previous"])
                 durable_unlink(pending)
             state = self.read()
+            self.publish_render_state(state)
             domains = self.domains()
             dirty = False
+            routing_dirty = False
             for ident, config in list(state["domains"].items()):
                 domain = domains.get(ident)
                 if domain is None:
@@ -400,6 +508,7 @@ class Runtime:
                     # IDs are authoritative; never derive deletion paths from names.
                     shutil.rmtree(ROOT / str(domain_id(ident)), ignore_errors=True)
                     dirty = True
+                    routing_dirty |= bool(config.get("enabled"))
                 elif config.get("enabled"):
                     try:
                         self.prepare(ident, config)
@@ -408,17 +517,20 @@ class Runtime:
                         elif not healthy(ident):
                             self.start(ident)
                         if domain["name"] != config["name"]:
+                            self.reconfigure(domain["name"])
                             config["name"] = domain["name"]
                             dirty = True
-                            self.reconfigure(domain["name"])
                     except GuardError as exc:
-                        config["last_error"] = str(exc)
-                        dirty = True
-            if dirty:
-                self.write(state)
+                        if config.get("last_error") != str(exc):
+                            config["last_error"] = str(exc)
+                            dirty = True
+            if routing_dirty:
                 self.routing(state)
                 execute(["/usr/sbin/nginx", "-t"])
+                self.record_reload()
                 execute(["/usr/bin/systemctl", "reload", "nginx"])
+            if dirty:
+                self.write(state)
         return {"ok": True}
 
     def uninstall(self):
@@ -436,9 +548,11 @@ class Runtime:
         self.reconcile()
         for ident, config in self.read()["domains"].copy().items():
             if config.get("enabled"):
-                self.apply(ident, {"enabled": False, "paths": config.get("paths", []), "ips": config.get("ips", [])})
+                self.apply(ident, {**{key: config[key] for key in SETTINGS_KEYS if key in config},
+                                   "enabled": False})
         execute(["/usr/bin/systemctl", "disable", "--now", "plesk-anubis-reconcile.timer"])
         NGINX.unlink(missing_ok=True)
+        NGINX_START.unlink(missing_ok=True)
         for name in ("plesk-anubis@.service", "plesk-anubis-reconcile.service", "plesk-anubis-reconcile.timer",
                      "plesk-anubis-geoip.service", "plesk-anubis-geoip.timer",
                      "plesk-anubis-runtime.service", "plesk-anubis-runtime.timer"):
@@ -499,9 +613,12 @@ ProtectHome=true
 ReadWritePaths={ROOT}/%i/data {RUN}/%i
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=
+MemoryMax=256M
 TimeoutStopSec=30
 '''
     atomic(Path("/etc/systemd/system/plesk-anubis@.service"), unit, 0o644)
+    NGINX_START.parent.mkdir(mode=0o755, exist_ok=True)
+    atomic(NGINX_START, f"[Service]\nExecStartPre={MODULE}/anubis-guard clean-nginx-sockets\n", 0o644)
     atomic(Path("/etc/systemd/system/plesk-anubis-reconcile.service"), f'''[Unit]
 Description=Reconcile Anubis protection with Plesk domains
 After=network.target
@@ -612,13 +729,25 @@ def install():
         atomic(Path("/etc/tmpfiles.d/plesk-anubis.conf"), f"d {RUN} 0755 root root -\n", 0o644)
         if not runtime.state_path.exists():
             runtime.write({"version": 1, "domains": {}})
-        runtime.routing(runtime.read())
+        state = runtime.read()
+        runtime.publish_render_state(state)
+        runtime.routing(state)
         execute(["/usr/bin/systemctl", "daemon-reload"])
         versions._activate_locked(selection["mode"], desired, force=True, probe=False)
         # Prepare suspended enabled sites without starting them.
         for ident, config in runtime.read()["domains"].items():
             if config.get("enabled") and ident not in versions.eligible():
                 runtime.prepare(ident, config)
+        # Existing vhosts need the normalized-path header and new logging/error
+        # behavior even when no customer saves settings after the upgrade.
+        revision = ROOT / "render" / "nginx-revision"
+        if not revision.is_file():
+            domains = runtime.domains()
+            names = [domains[ident]["name"] for ident, config in state["domains"].items()
+                     if config.get("enabled") and ident in domains]
+            if names:
+                runtime.reconfigure_sites(names)
+            atomic(revision, "1\n")
     execute(["/usr/bin/systemctl", "enable", "--now", "plesk-anubis-reconcile.timer"])
     runtime.reconcile()
     execute(["/usr/bin/systemctl", "enable", "--now", "plesk-anubis-geoip.timer"])

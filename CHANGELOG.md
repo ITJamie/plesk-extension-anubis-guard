@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 — safer web-server operations
+
+- Skip the privileged configuration helper for unprotected domains. Render protected domains from per-site snapshots so damage to the global settings file does not prevent regeneration.
+- Require explicit opt-in for customer management. Skip web-server reloads for unchanged saves and policy-only updates. Apply a shared cooldown to customer routing changes using the configured Plesk Apache restart interval, with a 60-second minimum.
+- Log requests once at the nginx edge, preserve application 502 and 504 responses, and clear stale private nginx listener sockets on service startup.
+- Match path exclusions against nginx's normalized path at section boundaries. For example, /api matches /api and its descendants.
+- Preserve unchanged policy and environment files during reconcile and retain all site settings during uninstall.
+- Limit new activations to 16 enabled sites by default and set a 256 MiB memory limit per Anubis service. Scope customer navigation to the client's domains.
+- Verify upgrades, vhost regeneration, customer saves and delegation, routing, and crash recovery on a development Plesk server.
+
 ## 0.8.3 — GitHub release discovery
 
 - Request ten releases per page and allow bounded API responses up to 8 MiB so release discovery can handle upstream asset metadata and notes.

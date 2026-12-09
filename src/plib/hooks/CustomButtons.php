@@ -28,7 +28,7 @@ class Modules_AnubisGuard_CustomButtons extends pm_Hook_CustomButtons
     public function isVisible($options = []): bool
     {
         try {
-            return Modules_AnubisGuard_Access::isAdmin() || Modules_AnubisGuard_Access::allowedDomainIds() !== [];
+            return Modules_AnubisGuard_Access::isAdmin() || Modules_AnubisGuard_Access::hasManageableDomains();
         } catch (pm_Exception $error) {
             return false;
         }

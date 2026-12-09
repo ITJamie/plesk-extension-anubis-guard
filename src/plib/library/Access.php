@@ -65,16 +65,25 @@ class Modules_AnubisGuard_Access
         }
     }
 
-    public static function allowedDomainIds(): array
+    private static function manageableDomains($client): Generator
     {
-        $client = self::client();
-        $ids = [];
-        foreach (pm_Domain::getAllDomains() as $domain) {
+        $admin = $client->isAdmin();
+        $domains = $admin ? pm_Domain::getAllDomains() : pm_Domain::getDomainsByClient($client);
+        foreach ($domains as $domain) {
             $id = (int) $domain->getId();
-            if ($client->isAdmin() || ($client->hasAccessToDomain($id) && self::permitted($client, $domain))) {
-                $ids[] = $id;
+            if ($admin || ($client->hasAccessToDomain($id) && self::permitted($client, $domain))) {
+                yield $id;
             }
         }
-        return $ids;
+    }
+
+    public static function allowedDomainIds(): array
+    {
+        return iterator_to_array(self::manageableDomains(self::client()), false);
+    }
+
+    public static function hasManageableDomains(): bool
+    {
+        return self::manageableDomains(self::client())->valid();
     }
 }

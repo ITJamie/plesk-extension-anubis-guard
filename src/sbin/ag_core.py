@@ -10,6 +10,17 @@ class GuardError(Exception):
     pass
 
 
+SETTINGS_KEYS = {"enabled", "paths", "ips", "challenge_mode", "difficulty", "failure_mode",
+                 "protection_scope", "included_paths", "image_style"}
+PATH_HEADER = "X-Plesk-Anubis-Normalized-Path"
+NGINX_MAPS = r'''map $http_upgrade $anubis_guard_connection { default upgrade; '' close; }
+map $uri $anubis_guard_path {
+    default "";
+    "~^[^\x00-\x1f\x7f]+$" "$uri?";
+}
+'''
+
+
 def domain_id(value):
     if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]{0,9}", str(value)):
         raise GuardError("Invalid Plesk domain ID")
@@ -47,7 +58,7 @@ def protection_scope(scope="all", paths=None):
 
 
 def settings(data):
-    if not isinstance(data, dict) or set(data) - {"enabled", "paths", "ips", "challenge_mode", "difficulty", "failure_mode", "protection_scope", "included_paths", "image_style"}:
+    if not isinstance(data, dict) or set(data) - SETTINGS_KEYS:
         raise GuardError("Unexpected website protection settings")
     if type(data.get("enabled")) is not bool:
         raise GuardError("Enabled must be a boolean")
@@ -101,9 +112,11 @@ def policy(config, storage, metrics, geoip=None):
     config = settings(config)
     bots = []
     for index, prefix in enumerate(config["paths"]):
-        # Go regexp syntax; escape literals rather than accepting user expressions.
+        # Match the normalized URI supplied by nginx. '?' marks the end of the
+        # path and prevents HTTP whitespace trimming from changing a match.
         escaped = re.sub(r"([\\.^$|?*+()\[\]{}])", r"\\\1", prefix)
-        bots.append({"name": f"plesk-path-{index}", "path_regex": "^" + escaped, "action": "ALLOW"})
+        pattern = "^" + escaped + ("" if prefix.endswith("/") else r"(/|\?$)")
+        bots.append({"name": f"plesk-path-{index}", "headers_regex": {PATH_HEADER: pattern}, "action": "ALLOW"})
     if config["ips"]:
         bots.append({"name": "plesk-ip-exclusions", "remote_addresses": config["ips"], "action": "ALLOW"})
     # Whole dependent rules must be omitted: removing just a condition could
@@ -265,7 +278,7 @@ class Transformer:
                  scope="all", included_paths=None, image_style="original",
                  artwork_root="/var/lib/plesk-anubis/assets/generic-v1"):
         self.ident = domain_id(ident)
-        if not re.fullmatch(r"[0-9a-f]{64}", secret):
+        if not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{64}", secret):
             raise GuardError("Missing origin key")
         self.secret = secret
         if not isinstance(failure_mode, str) or failure_mode not in ("closed", "open"):
@@ -297,8 +310,8 @@ class Transformer:
         # invalid headers, or opt into replaying non-idempotent requests.
         failure_directives = '''proxy_next_upstream error timeout;
             proxy_next_upstream_tries 2;
-            proxy_connect_timeout 2s;
-            proxy_intercept_errors off;''' if failover else ('proxy_intercept_errors off;' if bypass else 'proxy_intercept_errors on;')
+            proxy_connect_timeout 2s;''' if failover else ""
+        outage_page = "error_page 502 504 =503 @anubis_unavailable;" if not (bypass or failover) else ""
         destination = target if failover else f"unix:{target}"
         return parse(f'''
             proxy_http_version 1.1;
@@ -314,20 +327,22 @@ class Transformer:
             proxy_set_header X-Plesk-Anubis-Https {tls};
             proxy_set_header X-Plesk-Anubis-Port {port};
             proxy_set_header X-Plesk-Anubis-Origin "";
+            proxy_set_header {PATH_HEADER} {'""' if bypass else '$anubis_guard_path'};
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $anubis_guard_connection;
             proxy_buffering off;
             proxy_request_buffering off;
             proxy_read_timeout 3600s;
             {failure_directives}
-            error_page 502 504 =503 @anubis_unavailable;
+            proxy_intercept_errors off;
+            {outage_page}
             proxy_pass http://{destination};
         ''')
 
     def backend(self, nodes, secure, port):
         result = []
         for node in nodes:
-            if node.name in {"listen", "http2", "http3"} or node.name.startswith("ssl_"):
+            if node.name in {"listen", "http2", "http3", "access_log"} or node.name.startswith("ssl_"):
                 continue
             if node.name in {"set_real_ip_from", "real_ip_header", "real_ip_recursive"}:
                 raise GuardError("Custom real-IP directives require manual compatibility review")
@@ -387,7 +402,7 @@ class Transformer:
                 # the IP, TLS and backend routing selected by Plesk.
                 output += parse(f'''upstream {upstream} {{
                     server unix:{self.base}/anubis.sock max_fails=1 fail_timeout=2s;
-                    server unix:{sock} backup;
+                    server unix:{route} backup;
                 }}''')
             port_match = re.search(r":([0-9]+)$", unquote(listens[0].words[1]))
             if not port_match:
@@ -395,6 +410,7 @@ class Transformer:
             port = int(port_match[1])
             backend = self.backend(children, secure, port)
             backend = parse(f'''listen unix:{sock};
+                access_log off;
                 set_real_ip_from unix:;
                 real_ip_header X-Real-IP;
                 port_in_redirect off;
@@ -404,10 +420,11 @@ class Transformer:
             edge = [n for n in children if n.name in self.EDGE or (
                 n.name == "add_header" and len(n.words) > 1 and unquote(n.words[1]).lower() == "alt-svc")]
             # These directives are inherited by all public locations.
-            edge += parse('''location @anubis_unavailable {
-                default_type text/plain;
-                return 503 "Website protection is temporarily unavailable. Please try again shortly.\\n";
-            }''')
+            if not failover:
+                edge += parse('''location @anubis_unavailable {
+                    default_type text/plain;
+                    return 503 "Website protection is temporarily unavailable. Please try again shortly.\\n";
+                }''')
             if self.image_style == "generic":
                 # Exact filenames only: no directory alias or variable-based
                 # filesystem lookup, and no interception of challenge JS/APIs.
@@ -435,12 +452,13 @@ class Transformer:
                 for prefix in self.included_paths + ["/.within.website"]:
                     edge.append(Directive(["location", "=", quoted(prefix)], common))
                     edge.append(Directive(["location", "^~", quoted(prefix + "/")], common))
-            acme = self.proxy(route, "$scheme", "$server_port", 'on' if secure else '""')
+            acme = self.proxy(route, "$scheme", "$server_port", 'on' if secure else '""', bypass=True)
             acme = parse('if ($uri !~ "^/[.]well-known/acme-challenge/[A-Za-z0-9_-]+$") { return 404; }') + acme
             acme += parse(f'proxy_set_header X-Plesk-Anubis-Route "{suffix}";')
             edge.append(Directive(["location", "^~", "/.well-known/acme-challenge/"], acme))
             # Route socket is private, including ACME: never a public content listener.
             router = parse(f'''listen unix:{route};
+                access_log off;
                 server_name _;
                 client_max_body_size 0;
                 location / {{
@@ -449,6 +467,7 @@ class Transformer:
                     proxy_set_header X-Real-IP $http_x_real_ip;
                     proxy_set_header X-Forwarded-For $http_x_real_ip;
                     proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+                    proxy_set_header {PATH_HEADER} "";
                     proxy_set_header Upgrade $http_upgrade;
                     proxy_set_header Connection $anubis_guard_connection;
                     proxy_buffering off;
@@ -465,6 +484,7 @@ def ingress(ident, run="/run/plesk-anubis"):
     ident = domain_id(ident)
     return f'''server {{
         listen unix:{run}/{ident}/router.sock;
+        access_log off;
         server_name _;
         client_max_body_size 0;
         location / {{
@@ -474,6 +494,7 @@ def ingress(ident, run="/run/plesk-anubis"):
             proxy_set_header X-Real-IP $http_x_real_ip;
             proxy_set_header X-Forwarded-For $http_x_real_ip;
             proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+            proxy_set_header {PATH_HEADER} "";
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $anubis_guard_connection;
             proxy_buffering off;
@@ -486,7 +507,7 @@ def ingress(ident, run="/run/plesk-anubis"):
 
 
 def apache_guard(secret):
-    if not re.fullmatch(r"[0-9a-f]{64}", secret):
+    if not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{64}", secret):
         raise GuardError("Missing origin key")
     return f'''# Anubis Guard: block direct requests to Apache backend ports.
 RewriteEngine On

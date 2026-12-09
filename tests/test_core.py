@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/sbin"))
-from ag_core import GuardError, Transformer, apache_guard, domain_id, dump, ingress, parse, policy, settings, tokens
+from ag_core import PATH_HEADER, GuardError, Transformer, apache_guard, domain_id, dump, ingress, parse, policy, settings, tokens
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SECRET = "a" * 64
@@ -97,13 +97,23 @@ class ValidationTests(unittest.TestCase):
 
     def test_policy_precedes_embedded_defaults_and_persists(self):
         result = policy({"enabled": True, "paths": ["/a.b/"], "ips": ["192.0.2.0/24"]}, "/data/db", "/run/metrics")
-        self.assertEqual(result["bots"][0]["path_regex"], r"^/a\.b/")
+        self.assertEqual(result["bots"][0]["headers_regex"], {PATH_HEADER: r"^/a\.b/"})
         self.assertEqual(result["bots"][-1]["name"], "generic-browser")
         self.assertEqual(result["store"]["backend"], "bbolt")
         self.assertEqual(result["metrics"]["network"], "unix")
         self.assertFalse(result["metrics"]["debug"])
         self.assertEqual(result["thresholds"][2]["challenge"]["difficulty"], 2)
         json.dumps(result)
+
+    def test_path_exclusions_match_normalized_section_boundaries(self):
+        result = policy({"enabled": True, "paths": ["/static", "/assets/"]}, "/data/db", "/run/metrics")
+        static, assets = [re.compile(rule["headers_regex"][PATH_HEADER]) for rule in result["bots"][:2]]
+        for path in ("/static?", "/static/file?", "/static/?"):
+            self.assertIsNotNone(static.search(path))
+        for path in ("", "/staticfile?", "/Static/file?", "/other?", "/static??"):
+            self.assertIsNone(static.search(path))
+        self.assertIsNone(assets.search("/assets?"))
+        self.assertIsNotNone(assets.search("/assets/file?"))
 
 
 class LexerTests(unittest.TestCase):
@@ -156,7 +166,7 @@ class RoutingTests(unittest.TestCase):
                 primary, backup = group.children
                 self.assertIn("/7/anubis.sock", primary.words[1])
                 self.assertEqual(backup.words[2], "backup")
-                self.assertEqual(backup.words[1], backend.children[0].words[1])
+                self.assertEqual(backup.words[1], router.children[0].words[1])
                 common = next(n for n in edge.children if n.words == ["location", "/"])
                 text = dump(common.children)
                 self.assertIn(f"proxy_pass http://{group.words[1]};", text)
@@ -169,7 +179,7 @@ class RoutingTests(unittest.TestCase):
                 self.assertIn("X-Real-IP $remote_addr", text)
                 self.assertIn('X-Plesk-Anubis-Origin ""', text)
                 self.assertIn("set_real_ip_from unix:", dump(backend.children))
-                self.assertIn("return 503", dump(edge.children))
+                self.assertNotIn("error_page 502 504", text)
                 acme = next(n for n in edge.children if n.words == ["location", "^~", "/.well-known/acme-challenge/"])
                 self.assertNotIn("proxy_next_upstream", dump(acme.children))
             if name == "apache.conf":
@@ -243,7 +253,30 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;", edge)
         self.assertIn('proxy_set_header Forwarded "";', edge)
         self.assertIn('proxy_set_header X-Plesk-Anubis-Origin "";', edge)
+        self.assertIn(f"proxy_set_header {PATH_HEADER} $anubis_guard_path;", edge)
         self.assertRegex(edge, r'X-Plesk-Anubis-Route "[a-f0-9]{12}"')
+
+    def test_only_public_edge_writes_access_logs(self):
+        source = """server {
+            listen 127.0.0.1:18080;
+            access_log /var/log/site/access.log;
+            location / { access_log /var/log/site/private.log; root /srv/site; }
+        }"""
+        edge, backend, router = parse(Transformer(7, SECRET).transform(source))
+        self.assertIn("access_log /var/log/site/access.log;", dump(edge.children))
+        for private in (dump(backend.children), dump(router.children), ingress(7)):
+            self.assertEqual(private.count("access_log"), 1)
+            self.assertIn("access_log off;", private)
+
+    def test_closed_outage_mapping_is_local_to_the_anubis_proxy(self):
+        edge = parse(self.transform(scope="selected", included_paths=["/forums"]))[0]
+        for location in (n for n in edge.children if n.name == "location"):
+            directives = dump(location.children)
+            if "/7/anubis.sock" in directives:
+                self.assertIn("error_page 502 504 =503 @anubis_unavailable;", directives)
+                self.assertIn("proxy_intercept_errors off;", directives)
+            else:
+                self.assertNotIn("error_page 502 504", directives)
 
     def test_fpm_configuration_is_preserved_with_original_scheme(self):
         result = self.transform("fpm.conf")

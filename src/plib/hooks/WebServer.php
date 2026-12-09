@@ -7,6 +7,9 @@ class Modules_AnubisGuard_WebServer extends pm_Hook_WebServer
             return $content;
         }
         $id = (int) $domain->getId();
+        if (!Modules_AnubisGuard_Bridge::hasRenderState($id)) {
+            return $content;
+        }
         // SDK builds may invoke the hook on source or rendered template content.
         // Wrapping source in try/finally also handles Plesk's early-return branches.
         if (strpos($content, '<?') !== false) {
@@ -30,6 +33,9 @@ class Modules_AnubisGuard_WebServer extends pm_Hook_WebServer
 
     public function getDomainApacheConfig(pm_Domain $domain)
     {
-        return Modules_AnubisGuard_Bridge::transform((int) $domain->getId(), 'apache', '');
+        $id = (int) $domain->getId();
+        return Modules_AnubisGuard_Bridge::hasRenderState($id)
+            ? Modules_AnubisGuard_Bridge::transform($id, 'apache', '')
+            : '';
     }
 }

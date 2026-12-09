@@ -26,17 +26,34 @@ Stop Anubis briefly with fail closed selected: unselected URLs must still work w
 
 Access the panel through its port 443 nginx proxy. Save settings for an enabled site and confirm the POST receives JSON success, with nginx retaining its master process and no stop/start events in the journal. Repeat activation, deactivation, and a failed update/rollback. For Apache hosting, verify origin guards still take effect and its journal records a graceful reload. For nginx-only hosting, verify inactive/absent Apache is not started. Interrupt the browser connection during a save and confirm the UI explains that settings may already have been applied, offers Refresh status, and never repeats the POST automatically. Live service reloads cannot be exercised in this workspace.
 
+## Operational regression checks
+
+Use a disposable Plesk server. Exercise a bulk web configuration regeneration with a mix of protected and unprotected sites. Confirm unprotected hooks skip the helper and enabled sites render from their snapshots if the settings file is temporarily unreadable. Restore the settings file before other tests.
+
+Grant customer permissions on two subscriptions and make routing changes from both. Confirm the shared cooldown uses the configured Apache interval when it exceeds 60 seconds. Confirm challenge, difficulty, and exclusion edits cause no web-server reload. Check the hosting navigation and API with a delegated account. Confirm unchanged reconciliations preserve policy and environment file inodes, each public request produces one nginx access entry, and uninstall preserves all settings with protection disabled.
+
+Verify ordinary path normalization and exact exclusion boundaries over HTTP using the installed Anubis runtime. Compare a site-generated 502/504 to an Anubis socket outage in fail-closed mode. On this disposable server, kill nginx and confirm starting it again clears stale nginx sockets and restores protected and unprotected sites. Check the effective systemd memory limit and the admission limit for a new site.
+
+On 2026-12-09, the development box ran AlmaLinux 9.9, Plesk 18.0.81.7, nginx 1.30.6, Apache 2.4.62, PHP 8.4.28 and Anubis 1.28.1. Plesk upgraded to the review build of Anubis Guard 0.8.3. The installed ZIP had SHA-256 `0420f42e9ec2bf93afcd8f617fa3469c70dd4829b0b928ae37173fb3a741a6ba`.
+
+- Both protected and unprotected disposable sites regenerated while the global state file held invalid JSON. The protected site used its render snapshot.
+- A customer could list and save its own site after explicit opt-in. The API rejected a save for another site and rejected a save from a previously opened page after revocation. A subscription-scoped delegate saw only the sites in that subscription.
+- A policy-only customer save left the reload timestamp unchanged, and a routing change for a different domain was rejected during a configured 91-second Plesk interval. An unchanged reconcile preserved policy and environment inodes and modification times.
+- A normalized path under an excluded section reached the site, a neighboring path triggered a challenge, and the request produced one nginx access-log entry. A PHP-generated 504 passed through. Stopping the site's Anubis instance produced the fail-closed 503. The isolated nginx HTTP test also checked a 502 response.
+- After SIGKILL, nginx recovered with a new master process and a newly bound private socket. Both pre-existing sites and both disposable sites returned 200. systemd reported a 256 MiB memory limit and the helper rejected activation when the configured site limit was already reached.
+- Disabling the disposable site retained its other settings. The automated uninstall test exercised the uninstall path and verified that it retained all site settings. The development extension remained installed.
+
 ## Current evidence
 
 The implementation was checked on the supplied AlmaLinux 9.8/Plesk 18.0.81.3 environment using standalone PHP 8.4, Python 3.9, and nginx 1.30.5.
 
 - Pure Python tests cover settings, policy generation, nginx transformation, origin guards, transaction ordering, rollback, interrupted-apply recovery, and deterministic packaging.
 - PHP boundary tests cover customer/administrator access, cross-customer isolation, plan/client permission revocation, extension-context restoration, CSRF, mutation methods, identifiers, rendered-template handling, and early-return source templates.
-- Real nginx parses generated Apache-proxy and PHP-FPM configurations successfully. The sandbox then rejects socket operations during `nginx -t`; a full nginx configuration test and service startup remain unverified.
+- Real nginx parses generated Apache-proxy and PHP-FPM configurations successfully. The later development-box run passed `nginx -t` and the live restart check above.
 - PHP and JavaScript syntax checks pass.
 - The pinned Anubis archive could not be fetched because shell DNS/network access is restricted. The default installer ZIP contains a pinned, hash-verifying download routine; no runtime binary is included. Payload tests cover failed downloads/checksums, archive safety, offline bundles, and cached-version reuse using synthetic fixtures.
 
-The operator has confirmed that version 0.1.3 activates successfully on this server. The new 0.2.0 customer/plan flows are covered by SDK-boundary fixtures and browser-script tests; interactive validation with real Plesk customer accounts remains pending.
+The operator confirmed that version 0.1.3 activated successfully. The 0.2.0 customer/plan flows are covered by SDK-boundary fixtures and browser-script tests, with additional live customer API checks in the 0.8.3 run above.
 
 ## Required staging matrix
 
@@ -48,14 +65,14 @@ Use disposable domains on an unrestricted AlmaLinux 9/Plesk installation. Remove
 | Customer controls | Customer can enable, disable, edit both exclusions, and view status/errors for its own sites |
 | Customer isolation | Two customers cannot list, open, or mutate each other's sites; forged domain IDs receive 403 |
 | Delegated/restricted accounts | Plesk-authorized delegated domains are available; denied client permissions prevent reads and writes |
-| Plan permission | Native permission appears, defaults enabled, and follows subscription synchronization/overrides |
+| Plan permission | Native permission appears, defaults disabled, and follows subscription synchronization/overrides |
 | Permission revocation | Customer controls disappear and stale-page saves fail; existing protection continues and admin access remains |
 | Permission re-grant | Customer controls return with prior protection/exclusion settings intact |
 | Customer navigation | Hosting navigation opens authorized sites; a domain Security button focuses that site; aliases use the hosting domain |
 | Runtime acquisition | Pinned release downloads once; checksum/download failures leave site routing untouched; a second install reuses the verified cache; offline bundles install without network access |
 | Apache proxy and nginx-only/PHP-FPM | HTML, static files, PHP, nginx caches, and application routes go through Anubis |
 | Browser challenge | Real browsers complete proof of work, return to the original URI/query, and retain valid cookies across restart |
-| Default policy and exclusions | Default bot policy applies; literal path prefixes and IPv4/IPv6/CIDR exceptions work only as configured |
+| Default policy and exclusions | Default bot policy applies; normalized path sections and IPv4/IPv6/CIDR exceptions work only as configured |
 | HTTPS, HTTP, redirects | Original scheme, host, IP, PHP HTTPS state, redirects, and non-default ports remain correct |
 | IPv4/IPv6, default IP domain, aliases, subdomains | No route collisions or alternative public routes bypass protection |
 | Spoofing | Forged forwarding/origin/route headers and client Connection header lists do not bypass policy |

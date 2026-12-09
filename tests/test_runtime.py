@@ -1,6 +1,8 @@
 import copy
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -40,6 +42,7 @@ class FakeRuntime(ag_runtime.Runtime):
 
     def reconfigure(self, name):
         self.calls.append(("reconfigure", name, self.read()))
+        self.record_reload()
         if self.fail == "reconfigure":
             self.fail = None
             raise GuardError("nginx config failed")
@@ -145,7 +148,7 @@ class TransactionTests(unittest.TestCase):
         before = self.runtime.read()
         self.runtime.fail = "reconfigure"
         with self.assertRaisesRegex(GuardError, "nginx config failed"):
-            self.runtime.apply("7", {**self.settings, "paths": ["/changed/"]})
+            self.runtime.apply("7", {**self.settings, "paths": ["/changed/"], "failure_mode": "open"})
         config = self.runtime.read()["domains"]["7"]
         self.assertTrue(config["enabled"])
         self.assertEqual(config["paths"], before["domains"]["7"]["paths"])
@@ -187,6 +190,64 @@ class TransactionTests(unittest.TestCase):
 
     def test_disabled_hook_is_passthrough(self):
         self.assertEqual(self.runtime.render("7", "domain/nginxDomainVirtualHost.php", "original"), "original")
+
+    def test_domain_rendering_survives_corrupt_global_state(self):
+        self.runtime.apply("7", self.settings)
+        key = self.runtime.read()["domains"]["7"]["origin_key"]
+        self.runtime.state_path.write_text("invalid JSON")
+        self.assertIn(key, self.runtime.render("7", "apache", ""))
+        self.assertEqual(self.runtime.render("8", "apache", ""), "")
+        self.assertEqual((self.root / "render/7.json").stat().st_mode & 0o777, 0o600)
+
+    def test_policy_only_and_identical_saves_skip_web_regeneration(self):
+        self.runtime.apply("7", self.settings)
+        self.runtime.calls.clear()
+        updated = {**self.settings, "paths": ["/new/"]}
+        self.runtime.apply("7", updated, customer=True)
+        self.assertEqual([call[0] for call in self.runtime.calls], ["prepare", "start"])
+        self.runtime.calls.clear()
+        self.runtime.apply("7", updated, customer=True)
+        self.assertEqual(self.runtime.calls, [])
+
+    def test_customer_reload_cooldown_is_global_and_uses_plesk_interval(self):
+        self.runtime.available["8"] = {**self.runtime.available["7"], "id": 8, "name": "other.test"}
+        with patch.object(ag_runtime.time, "time", return_value=1000):
+            self.runtime.apply("7", self.settings, customer=True)
+        self.runtime.calls.clear()
+        with patch.object(ag_runtime.time, "time", return_value=1065), \
+                patch.object(ag_runtime, "execute", return_value="120\n"):
+            with self.assertRaisesRegex(GuardError, "Try again in"):
+                self.runtime.apply("8", self.settings, customer=True)
+            self.assertEqual(self.runtime.calls, [])
+        with patch.object(ag_runtime.time, "time", return_value=1120), \
+                patch.object(ag_runtime, "execute", return_value="120\n"):
+            self.runtime.apply("8", self.settings, customer=True)
+        self.assertTrue(self.runtime.read()["domains"]["8"]["enabled"])
+
+    def test_instance_limit_rejects_new_sites_and_allows_existing_changes(self):
+        (self.root / "site-limit").write_text("1")
+        self.runtime.available["8"] = {**self.runtime.available["7"], "id": 8, "name": "other.test"}
+        self.runtime.apply("7", self.settings)
+        with self.assertRaisesRegex(GuardError, "limit of 1"):
+            self.runtime.apply("8", self.settings)
+        self.runtime.apply("7", {**self.settings, "difficulty": 3})
+        self.runtime.apply("7", {**self.settings, "enabled": False})
+        self.runtime.apply("8", self.settings)
+        self.assertTrue(self.runtime.read()["domains"]["8"]["enabled"])
+
+    def test_uninstall_preserves_all_settings(self):
+        config = {**self.settings, "ips": ["192.0.2.0/24"], "challenge_mode": "proof-of-work",
+                  "difficulty": 5, "failure_mode": "open", "protection_scope": "selected",
+                  "included_paths": ["/forums"], "image_style": "generic"}
+        self.runtime.apply("7", config)
+        previous = self.runtime.read()["domains"]["7"]
+        unlink = Path.unlink
+        with patch.object(self.runtime, "reconcile"), patch.object(ag_runtime, "execute"), \
+                patch.object(Path, "unlink", autospec=True, side_effect=lambda path, **kw:
+                             unlink(path, **kw) if path.is_relative_to(self.root) else None):
+            self.runtime.uninstall()
+        self.assertEqual(self.runtime.read()["domains"]["7"], {**previous, "enabled": False})
+        self.assertFalse((self.root / "render/7.json").exists())
 
     def test_crash_journal_recovers_previous_state(self):
         self.runtime.apply("7", self.settings)
@@ -258,6 +319,11 @@ class TransactionTests(unittest.TestCase):
 
 
 class ReconfigureTests(unittest.TestCase):
+    def setUp(self):
+        timestamp = patch.object(ag_runtime.Runtime, "record_reload")
+        timestamp.start()
+        self.addCleanup(timestamp.stop)
+
     def test_graceful_reload_preserves_panel_connection_and_apache_guard_order(self):
         with patch.object(ag_runtime.Path, "is_file", return_value=True), \
                 patch.object(ag_runtime, "execute", side_effect=lambda args, **kw:
@@ -337,10 +403,14 @@ class DirectoryPermissionTests(unittest.TestCase):
                         self.assertEqual((root / "7").stat().st_mode & 0o777, 0o750)
                         self.assertEqual((root / "7/data").stat().st_mode & 0o777, 0o700)
                         ownership.assert_any_call(run / "7", 0, 789)
+                        generated = [root / "7" / name for name in
+                                     ("policy.json", "policies/1.28.1.json", "environment")]
+                        before = [path.stat().st_ino for path in generated]
                         # Existing directories created by a prior version are repaired too.
                         ag_runtime.os.chmod(run / "7", 0o750)
                         key_before = (root / "7/signing-key").read_bytes()
                         runtime.prepare("7", config)
+                        self.assertEqual([path.stat().st_ino for path in generated], before)
                         self.assertEqual((run / "7").stat().st_mode & 0o777, 0o770)
                         self.assertEqual((root / "7/signing-key").read_bytes(), key_before)
                         runtime.prepare("7", {**config, "challenge_mode": "proof-of-work", "difficulty": 3})
@@ -351,6 +421,27 @@ class DirectoryPermissionTests(unittest.TestCase):
 
 
 class StartupTests(unittest.TestCase):
+    def test_cleanup_removes_only_stale_nginx_socket_nodes(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ag_runtime, "RUN", Path(temp)):
+            domain = Path(temp) / "7"
+            domain.mkdir()
+            stale = domain / "b-0123456789ab.sock"
+            live = domain / "router.sock"
+            anubis = domain / "anubis.sock"
+            for path in (stale, live, anubis):
+                os.mknod(path, stat.S_IFSOCK | 0o600)
+            regular = domain / "r-0123456789ab.sock"
+            regular.touch()
+            symlink = domain / "r-1123456789ab.sock"
+            symlink.symlink_to(live)
+            with patch.object(Path, "read_text", return_value=f"header\n0 2 0 0 0001 01 42 {live}\n"):
+                ag_runtime.clean_nginx_sockets()
+            self.assertFalse(stale.exists())
+            self.assertTrue(live.is_socket())
+            self.assertTrue(anubis.is_socket())
+            self.assertTrue(regular.is_file())
+            self.assertTrue(symlink.is_symlink())
+
     def test_successful_start_returns_after_health_check(self):
         with patch.object(ag_runtime, "execute", return_value="") as command, \
                 patch.object(ag_runtime, "healthy", return_value=True):
